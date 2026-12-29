@@ -60,8 +60,7 @@ void AsyncSMS::send(String number, const char *message, uint8_t len) {
 void AsyncSMS::process() {
 	if (!_receiving && !_waitingForResponse) {
 		if (queueAvailable()) {
-			_waitingForResponse = true;
-			_waitingForResponseTimer.start(15000);
+			waitForResponse();
 			
 			String cmd = dequeue();
 			
@@ -128,6 +127,8 @@ void AsyncSMS::process() {
 		_waitingForResponseTimer.stop();
 		_waitingForResponse = false;
 		log("Waiting for Response Timeout");
+		
+		cancelSendingAndRetry();
 	}
 	if (_stateRefreshTimer.available()) {
 		enqueue("AT+CREG?");
@@ -138,15 +139,9 @@ void AsyncSMS::process() {
 
 void AsyncSMS::processSMSSending() {
 	bool success = isOK();
-	if (_smsSendRetry == SMS_RETRY_COUNT) {
-		_smsSendRetry = 0;
-		_sendingStage = SMSSendingStageEnum::Idle;
-		_smsSendQueueBeginIndex++;
-		if (_smsSendQueueBeginIndex == SMS_SEND_QUEUE_LENGTH)
-			_smsSendQueueBeginIndex = 0;
-	} else if (_sendingStage == SMSSendingStageEnum::Starting) {
+	if (_sendingStage == SMSSendingStageEnum::Starting) {
 		if (success) {
-			_waitingForResponse = true;
+			waitForResponse();
 			_sendingStage = SMSSendingStageEnum::SendingText;
 			log("Sending SMS");
 			log(_smsSendQueue[_smsSendQueueBeginIndex].number);
@@ -160,7 +155,7 @@ void AsyncSMS::processSMSSending() {
 		}
 	} else if (_sendingStage == SMSSendingStageEnum::SendingText) {
 		if (success) {
-			_waitingForResponse = true;
+			waitForResponse();
 			_sendingStage = SMSSendingStageEnum::Finishing;
 			_gsm->write((char)26);
 			_gsm->write('\n');
@@ -181,9 +176,38 @@ void AsyncSMS::processSMSSending() {
 }
 
 void AsyncSMS::retrySMSSend() {
-	_sendingStage = SMSSendingStageEnum::Idle;
-	_smsSendRetry++;
-	enqueueWithoutNewLine("SMS");
+    _sendingStage = SMSSendingStageEnum::Idle;
+
+    _smsSendRetry++;
+	
+    if (_smsSendRetry >= SMS_RETRY_COUNT) {
+        _smsSendRetry = 0;
+
+        _smsSendQueueBeginIndex++;
+        if (_smsSendQueueBeginIndex == SMS_SEND_QUEUE_LENGTH) {
+            _smsSendQueueBeginIndex = 0;
+        }
+
+        log("SMS retry limit reached");
+        return;
+    }
+    log("Retrying SMS send");
+
+    enqueueWithoutNewLine("SMS");
+}
+
+void AsyncSMS::cancelSendingAndRetry() {
+    // Jesli trwa wysylanie SMS-a, ponow probe
+    if (_sendingStage != SMSSendingStageEnum::Idle) {
+
+        // Przerwij niedokonczona komende AT+CMGS,
+        // jesli modem oczekuje na prompt lub tresc SMS-a
+        if (_sendingStage == SMSSendingStageEnum::SendingText) {
+            _gsm->write((char)27);  // ESC
+        }
+
+        retrySMSSend();
+    }
 }
 
 void AsyncSMS::handleCommandResponse() {
@@ -398,4 +422,9 @@ uint16_t AsyncSMS::findLineBreak(char *msg, uint16_t len) {
 		}
 	}
 	return 0;
+}
+
+void AsyncSMS::waitForResponse() {
+    _waitingForResponse = true;
+    _waitingForResponseTimer.start(15000);
 }

@@ -97,9 +97,11 @@ private:
 	void parseSMS();
 	void checkRegistrationState(uint8_t registrationEnabledState, uint8_t registrationState);
 	
+	void cancelSendingAndRetry();
 	void retrySMSSend();
 	void processSMSSending();
 	void clearSMSBuffer();
+	void waitForResponse();
 	
 	uint16_t findLineBreak(char *_msg, uint16_t len);
 	
