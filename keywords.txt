@@ -17,5 +17,6 @@ process	KEYWORD2
 deleteAllSMS	KEYWORD2
 fillState	KEYWORD2
 smsReceived	KEYWORD2
+smsStatusChanged	KEYWORD2
 logger	KEYWORD2
 

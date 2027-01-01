@@ -39,22 +39,36 @@ void AsyncSMS::reinitGSMModuleConnection() {
 }
 
 void AsyncSMS::send(String number, const char *message, uint8_t len) {
-	enqueueWithoutNewLine("SMS");
-		
+	send(number, message, len, 0, 0);
+}
+
+bool AsyncSMS::send(String number, const char *message, uint8_t len, uint8_t id, uint8_t recipient) {
+	SmsQueueItem &item = _smsSendQueue[_smsSendQueueEndIndex];
+	if (_smsSendQueueCount >= SMS_SEND_QUEUE_LENGTH) {
+		log("SMS queue full");
+		if (smsStatusChanged)
+			smsStatusChanged(id, recipient, SMS_STATUS_REJECTED, 0);
+		return false;
+	}
+
 	uint8_t maxLen = len;
 	if (maxLen > SMS_SEND_MSG_LEN - 1) {
 		maxLen = SMS_SEND_MSG_LEN - 1;
 	}
-	SmsQueueItem item;
-	strncpy(item.number, number.c_str(), PHONE_NUMBER_LEN);
+	strncpy(item.number, number.c_str(), PHONE_NUMBER_LEN - 1);
+	item.number[PHONE_NUMBER_LEN - 1] = '\0';
 	strncpy(item.message, message, maxLen);
 	item.message[maxLen] = '\0';
-	
-	_smsSendQueue[_smsSendQueueEndIndex] = item;
+	item.id = id;
+	item.recipient = recipient;
 	
 	_smsSendQueueEndIndex++;
 	if (_smsSendQueueEndIndex == SMS_SEND_QUEUE_LENGTH)
 		_smsSendQueueEndIndex = 0;
+	_smsSendQueueCount++;
+
+	notifyStatus(item, SMS_STATUS_QUEUED, 0);
+	return true;
 }
 
 void AsyncSMS::process() {
@@ -69,12 +83,9 @@ void AsyncSMS::process() {
 			Serial.println(cmd);
 			Serial.println(_cmdQueueStart);
 			#endif
-			if (cmd == "SMS") {
-				_sendingStage = SMSSendingStageEnum::Starting;
-				_gsm->write("AT+CMGF=1\n");
-			} else {
-				_gsm->write(cmd.c_str());
-			}
+			_gsm->write(cmd.c_str());
+		} else if (_smsSendQueueCount > 0) {
+			startSMSSending();
 		}
 	}
 
@@ -109,13 +120,15 @@ void AsyncSMS::process() {
 		#endif
 		
 		if (_waitingForResponse) {
-			_waitingForResponseTimer.stop();
-			_waitingForResponse = false;
-			
 			if (_sendingStage != SMSSendingStageEnum::Idle) {
-				processSMSSending();
+				// Anything unrelated to sending (e.g. an incoming SMS) is not a response, keep waiting
+				if (processSMSSending())
+					handleCommandResponse();
+			} else {
+				_waitingForResponseTimer.stop();
+				_waitingForResponse = false;
+				handleCommandResponse();
 			}
-			handleCommandResponse();
 		}
 		if (isNewSMS()) {
 			log("SMS received");
@@ -123,7 +136,7 @@ void AsyncSMS::process() {
 		}
 		clearSMSBuffer();
 	}
-	if (_waitingForResponseTimer.available()) {
+	if (!_receiving && _waitingForResponseTimer.available()) {
 		_waitingForResponseTimer.stop();
 		_waitingForResponse = false;
 		log("Waiting for Response Timeout");
@@ -131,16 +144,31 @@ void AsyncSMS::process() {
 		cancelSendingAndRetry();
 	}
 	if (_stateRefreshTimer.available()) {
-		enqueue("AT+CREG?");
-		enqueue("AT+CSQ");
+		// Refreshing must not delay messages nor overflow the queue when the modem is not responding
+		if (!queueAvailable() && _smsSendQueueCount == 0) {
+			enqueue("AT+CREG?");
+			enqueue("AT+CSQ");
+		}
 		_stateRefreshTimer.restart();
 	}
 }
 
-void AsyncSMS::processSMSSending() {
-	bool success = isOK();
+void AsyncSMS::startSMSSending() {
+	waitForResponse();
+	_sendingStage = SMSSendingStageEnum::Starting;
+	notifyStatus(_smsSendQueue[_smsSendQueueBeginIndex], SMS_STATUS_SENDING, _smsSendRetry + 1);
+	_gsm->write("AT+CMGF=1\n");
+}
+
+// Returns false if received data is not a response to the current sending stage
+bool AsyncSMS::processSMSSending() {
 	if (_sendingStage == SMSSendingStageEnum::Starting) {
-		if (success) {
+		if (_smsUnconfirmed && isSMSSend()) {
+			// Late confirmation of the previous attempt, do not send the message again
+			finishSMSSending(SMS_STATUS_SENT);
+			return true;
+		}
+		if (hasLine("OK", true)) {
 			waitForResponse();
 			_sendingStage = SMSSendingStageEnum::SendingText;
 			log("Sending SMS");
@@ -150,50 +178,60 @@ void AsyncSMS::processSMSSending() {
 			_gsm->write(_smsSendQueue[_smsSendQueueBeginIndex].number);
 			_gsm->write("\"\r");
 			_gsm->write(_smsSendQueue[_smsSendQueueBeginIndex].message);
-		} else {
-			retrySMSSend();
+			return true;
 		}
 	} else if (_sendingStage == SMSSendingStageEnum::SendingText) {
-		if (success) {
-			waitForResponse();
+		if (hasLine(">", true)) {
+			waitForResponse(SMS_WAITING_FOR_SEND_CONFIRMATION_TIMEOUT);
 			_sendingStage = SMSSendingStageEnum::Finishing;
 			_gsm->write((char)26);
 			_gsm->write('\n');
-		} else {
-			retrySMSSend();
+			return true;
 		}
 	} else if (_sendingStage == SMSSendingStageEnum::Finishing) {
 		if (isSMSSend()) {
-			_smsSendRetry = 0;
-			_sendingStage = SMSSendingStageEnum::Idle;
-			_smsSendQueueBeginIndex++;
-			if (_smsSendQueueBeginIndex == SMS_SEND_QUEUE_LENGTH)
-				_smsSendQueueBeginIndex = 0;
-		} else {
-			retrySMSSend();
+			finishSMSSending(SMS_STATUS_SENT);
+			return true;
 		}
-	} 
+	}
+	if (isError()) {
+		retrySMSSend();
+		return true;
+	}
+	return false;
+}
+
+void AsyncSMS::finishSMSSending(uint8_t status) {
+	SmsQueueItem &item = _smsSendQueue[_smsSendQueueBeginIndex];
+	uint8_t attempts = _smsSendRetry + 1;
+
+	_waitingForResponseTimer.stop();
+	_waitingForResponse = false;
+	_sendingStage = SMSSendingStageEnum::Idle;
+	_smsSendRetry = 0;
+	_smsUnconfirmed = false;
+
+	_smsSendQueueBeginIndex++;
+	if (_smsSendQueueBeginIndex == SMS_SEND_QUEUE_LENGTH)
+		_smsSendQueueBeginIndex = 0;
+	_smsSendQueueCount--;
+
+	notifyStatus(item, status, attempts);
 }
 
 void AsyncSMS::retrySMSSend() {
-    _sendingStage = SMSSendingStageEnum::Idle;
+	if (_smsSendRetry + 1 >= SMS_RETRY_COUNT) {
+		log("SMS retry limit reached");
+		finishSMSSending(_smsUnconfirmed ? SMS_STATUS_UNCONFIRMED : SMS_STATUS_FAILED);
+		return;
+	}
+	log("Retrying SMS send");
 
-    _smsSendRetry++;
-	
-    if (_smsSendRetry >= SMS_RETRY_COUNT) {
-        _smsSendRetry = 0;
-
-        _smsSendQueueBeginIndex++;
-        if (_smsSendQueueBeginIndex == SMS_SEND_QUEUE_LENGTH) {
-            _smsSendQueueBeginIndex = 0;
-        }
-
-        log("SMS retry limit reached");
-        return;
-    }
-    log("Retrying SMS send");
-
-    enqueueWithoutNewLine("SMS");
+	// The message is still first in the queue, so process() will start it again
+	_waitingForResponseTimer.stop();
+	_waitingForResponse = false;
+	_sendingStage = SMSSendingStageEnum::Idle;
+	_smsSendRetry++;
 }
 
 void AsyncSMS::cancelSendingAndRetry() {
@@ -205,9 +243,18 @@ void AsyncSMS::cancelSendingAndRetry() {
         if (_sendingStage == SMSSendingStageEnum::SendingText) {
             _gsm->write((char)27);  // ESC
         }
+        // Tresc zostala przekazana, wiec SMS mogl wyjsc mimo braku potwierdzenia
+        if (_sendingStage == SMSSendingStageEnum::Finishing) {
+            _smsUnconfirmed = true;
+        }
 
         retrySMSSend();
     }
+}
+
+void AsyncSMS::notifyStatus(const SmsQueueItem &item, uint8_t status, uint8_t attempts) {
+	if (smsStatusChanged)
+		smsStatusChanged(item.id, item.recipient, status, attempts);
 }
 
 void AsyncSMS::handleCommandResponse() {
@@ -247,11 +294,11 @@ void AsyncSMS::deleteAllSMS() {
 }
 
 bool AsyncSMS::isNewSMS() {
-	return checkFunctionResult("+CMT:");
+	return hasLine("+CMT:", false);
 }
 
 bool AsyncSMS::isSMSSend() {
-	return checkFunctionResult("+CMGS:");
+	return hasLine("+CMGS:", false);
 }
 
 bool AsyncSMS::isOK() {
@@ -259,7 +306,23 @@ bool AsyncSMS::isOK() {
 }
 
 bool AsyncSMS::isError() {
-	return checkFunctionResult("ERROR");
+	return hasLine("ERROR", true) || hasLine("+CMS ERROR", true) || hasLine("+CME ERROR", true);
+}
+
+// Checks if any of received lines starts with given prefix.
+// With skipReceivedSMS the content of an incoming SMS is not taken into account.
+bool AsyncSMS::hasLine(const char *prefix, bool skipReceivedSMS) {
+	uint16_t len = strlen(prefix);
+	for (uint16_t i = 0; i < _receivedMessageIndex; i++) {
+		if (i > 0 && _receivedMessage[i - 1] != 10)
+			continue;
+		uint16_t left = _receivedMessageIndex - i;
+		if (left >= len && strncmp(&_receivedMessage[i], prefix, len) == 0)
+			return true;
+		if (skipReceivedSMS && left >= 5 && strncmp(&_receivedMessage[i], "+CMT:", 5) == 0)
+			return false;
+	}
+	return false;
 }
 
 bool AsyncSMS::checkFunctionResult(String toCheck) {
@@ -320,9 +383,15 @@ void AsyncSMS::enqueue(String cmd) {
 }
 
 void AsyncSMS::enqueueWithoutNewLine(String cmd) {
-	_cmdQueue[_cmdQueueEnd++] = cmd;
-	if (_cmdQueueEnd == GSM_CMD_QUEUE_LEN)
-		_cmdQueueEnd = 0;
+	uint8_t next = _cmdQueueEnd + 1;
+	if (next == GSM_CMD_QUEUE_LEN)
+		next = 0;
+	if (next == _cmdQueueStart) {
+		log("Cmd queue full");
+		return;
+	}
+	_cmdQueue[_cmdQueueEnd] = cmd;
+	_cmdQueueEnd = next;
 }
 
 String AsyncSMS::dequeue() {
@@ -424,7 +493,7 @@ uint16_t AsyncSMS::findLineBreak(char *msg, uint16_t len) {
 	return 0;
 }
 
-void AsyncSMS::waitForResponse() {
+void AsyncSMS::waitForResponse(uint32_t timeout) {
     _waitingForResponse = true;
-    _waitingForResponseTimer.start(15000);
+    _waitingForResponseTimer.start(timeout);
 }
