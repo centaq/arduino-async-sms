@@ -111,7 +111,7 @@ Both above examples combined together with addition of `logger` which is mainly 
 ## Limitations
 There are few know limitations that might be (or might not - depending on your working scenario) blocking and will require changes in library code.
 1. The sender/receiver number is limited to 13 chars long (including null at the end) and country id number like '+48' but can be easily changed in header file.
-2. You can queue up to 16 cmds (which is more internal lib thing), including 4 for sending SMS
+2. You can queue up to 4 SMS. Another one is rejected until there is a free place
 3. Outgoing SMS max length is set to be 160 chars long
 4. Incoming SMS max length is set to be 200 chars long
 5. Library is using HardwareSerial

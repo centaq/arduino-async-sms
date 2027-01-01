@@ -61,6 +61,7 @@ private:
 	SmsQueueItem _smsSendQueue[SMS_SEND_QUEUE_LENGTH];
 	uint8_t _smsSendQueueBeginIndex = 0;
 	uint8_t _smsSendQueueEndIndex = 0;
+	uint8_t _smsSendQueueCount = 0;
 	SMSSendingStageEnum _sendingStage = SMSSendingStageEnum::Idle;
 	uint8_t _smsSendRetry = 0;
   
@@ -81,12 +82,12 @@ private:
 	void reinitGSMModuleConnection();
 	
 	void enqueue(String cmd);
-	void enqueueSMS(String cmd);
 	void enqueueWithoutNewLine(String cmd);
 	String dequeue();
 	bool queueAvailable();
 	
 	bool checkFunctionResult(String toCheck);
+	bool hasLine(const char *prefix, bool skipReceivedSMS);
 	bool isNewSMS();
 	bool isSMSSend();
 	bool isOK();
@@ -99,7 +100,9 @@ private:
 	
 	void cancelSendingAndRetry();
 	void retrySMSSend();
-	void processSMSSending();
+	void startSMSSending();
+	void finishSMSSending();
+	bool processSMSSending();
 	void clearSMSBuffer();
 	void waitForResponse();
 	
