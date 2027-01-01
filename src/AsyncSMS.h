@@ -18,6 +18,16 @@
 #define RECEIVED_SMS_MAX_LENGTH 200
 
 #define SMS_WAITING_FOR_CMD_RESPONSE_TIMEOUT 15000
+// The network may need much longer to confirm the message than to answer a simple command
+#define SMS_WAITING_FOR_SEND_CONFIRMATION_TIMEOUT 60000
+
+// Values reported by smsStatusChanged
+#define SMS_STATUS_QUEUED 2
+#define SMS_STATUS_SENDING 3
+#define SMS_STATUS_SENT 10			// accepted by the network, it does not mean delivered
+#define SMS_STATUS_FAILED 20
+#define SMS_STATUS_UNCONFIRMED 21	// text was passed to the modem, but it never confirmed sending
+#define SMS_STATUS_REJECTED 22		// sending queue is full
 
 #define REGISTRATION_ERROR_CHECKS 5
 
@@ -47,6 +57,8 @@ private:
 	struct SmsQueueItem {
 		char number[PHONE_NUMBER_LEN];
 		char message[SMS_SEND_MSG_LEN];
+		uint8_t id;
+		uint8_t recipient;
 	};
 	
 	Stream *_gsm;
@@ -64,6 +76,7 @@ private:
 	uint8_t _smsSendQueueCount = 0;
 	SMSSendingStageEnum _sendingStage = SMSSendingStageEnum::Idle;
 	uint8_t _smsSendRetry = 0;
+	bool _smsUnconfirmed = false;
   
     Timers _receivingMessageTimer;
     Timers _waitingForResponseTimer;
@@ -101,10 +114,11 @@ private:
 	void cancelSendingAndRetry();
 	void retrySMSSend();
 	void startSMSSending();
-	void finishSMSSending();
+	void finishSMSSending(uint8_t status);
 	bool processSMSSending();
+	void notifyStatus(const SmsQueueItem &item, uint8_t status, uint8_t attempts);
 	void clearSMSBuffer();
-	void waitForResponse();
+	void waitForResponse(uint32_t timeout = SMS_WAITING_FOR_CMD_RESPONSE_TIMEOUT);
 	
 	uint16_t findLineBreak(char *_msg, uint16_t len);
 	
@@ -124,12 +138,15 @@ public:
 	
 	void init();
 	void send(String number, const char *message, uint8_t len);
+	// id and recipient are only passed back to smsStatusChanged. Returns false if the queue is full
+	bool send(String number, const char *message, uint8_t len, uint8_t id, uint8_t recipient);
 	void process();
 	void deleteAllSMS();
 	uint8_t fillState(uint8_t index, uint8_t* state);
 	
 	void (*smsReceived)(char * number, char * message);
 	void (*smsReceivedWithDate)(char * number, char * message, char * dt);
+	void (*smsStatusChanged)(uint8_t id, uint8_t recipient, uint8_t status, uint8_t attempts) = NULL;
 	void (*logger)(const char *msg);
 };
 

@@ -73,6 +73,22 @@ As you can also see, you have to specify message length while sending sms.
 Above example shows how SoftwareSerial can be use with asynchronous sms library.
 The major difference is with the fact that software serial is initialize outside library native code.
 
+### Tracking sending status
+
+    void smsStatus(uint8_t id, uint8_t recipient, uint8_t status, uint8_t attempts) {
+      if (status == SMS_STATUS_SENT) {
+        //Accepted by the network (it does not mean delivered)
+      }
+    }
+
+    void setup() {
+      smsHelper.init();
+      smsHelper.smsStatusChanged = *smsStatus;
+      smsHelper.send("+48123456789", "Hello", 5, 1, 1); //id = 1, recipient = 1
+    }
+
+`id` and `recipient` are your own values, passed back to the callback. Possible statuses: `SMS_STATUS_QUEUED`, `SMS_STATUS_SENDING`, `SMS_STATUS_SENT`, `SMS_STATUS_FAILED`, `SMS_STATUS_UNCONFIRMED` (the modem received the text but never confirmed sending) and `SMS_STATUS_REJECTED` (queue is full, `send` returns false).
+
 ### Full example
 
     #include "AsyncSMS.h"
